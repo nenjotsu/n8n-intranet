@@ -4,61 +4,68 @@ services:
     container_name: n8n
     restart: always
     ports:
-      - "5678:5678"
+      - "127.0.0.1:5678:5678"
     volumes:
       - n8n_data:/home/node/.n8n
     environment:
       - GENERIC_TIMEZONE=Asia/Manila
-      - N8N_HOST=localhost
-      - N8N_DEFAULT_CREDENTIAL_BASE_URL=http://n8n:5678 
+      - "N8N_HOST=${N8N_HOST:?Set N8N_HOST to the internal DNS hostname}"
+      - N8N_PROTOCOL=https
+      - N8N_EDITOR_BASE_URL=https://${N8N_HOST}/
+      - WEBHOOK_URL=https://${N8N_HOST}/
+      - N8N_PROXY_HOPS=1
+      - N8N_DEFAULT_CREDENTIAL_BASE_URL=http://n8n:5678
       - DB_TYPE=postgresdb
-      - DB_POSTGRESDB_HOST=postgres-17
-      - DB_POSTGRESDB_DATABASE=${POSTGRES_DB}
-      - DB_POSTGRESDB_USER=${POSTGRES_USER}
-      - DB_POSTGRESDB_PASSWORD=${POSTGRES_PASSWORD}
-      - N8N_SECURE_COOKIE=false
+      # Restore the existing n8n database here before starting n8n.
+      - DB_POSTGRESDB_HOST=pgvector-db
+      - DB_POSTGRESDB_DATABASE=n8n
+      - DB_POSTGRESDB_USER=n8n
+      - "DB_POSTGRESDB_PASSWORD=${N8N_DB_PASSWORD:?Set the password for the n8n role on pgvector-db}"
+      - N8N_SECURE_COOKIE=true
     networks:
-      - ${NETWORK_NAME}
+      - n8n-ollama-network
     depends_on:
-      - postgres-17
-      - timescaledb
-      # - qdrant
-      - pgvector-db
+      timescaledb:
+        condition: service_started
+      pgvector-db:
+        condition: service_healthy
 
   ollama:
     image: ollama/ollama:latest
     container_name: ollama
     restart: always
-    ports:
-      - "11434:11434"
     volumes:
       - ollama_data:/root/.ollama
     environment:
       - OLLAMA_HOST=0.0.0.0
     networks:
-      - ${NETWORK_NAME}
+      - n8n-ollama-network
 
   postgres-17:
     image: postgres:17
     container_name: postgres-17
     restart: always
-    ports:
-      - "6543:5432"
     environment:
       - POSTGRES_DB=${POSTGRES_DB}
       - POSTGRES_USER=${POSTGRES_USER}
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -h 127.0.0.1 -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
     volumes:
       - postgres-17-basic:/var/lib/postgresql/data
     networks:
-      - ${NETWORK_NAME}
+      - n8n-ollama-network
 
   timescaledb:
     image: timescale/timescaledb:latest-pg16
     container_name: timescaledb
     restart: always
-    ports:
-      - "5433:5432"
     environment:
       - POSTGRES_DB=${TIMESCALEDB_DB}
       - POSTGRES_USER=${TIMESCALEDB_USER}
@@ -66,36 +73,65 @@ services:
     volumes:
       - timescale-data:/var/lib/postgresql/data
     networks:
-      - ${NETWORK_NAME}
-
-  # qdrant:
-  #   image: qdrant/qdrant:latest
-  #   container_name: qdrant
-  #   restart: always
-  #   ports:
-  #     - "6333:6333"
-  #     - "6334:6334"
-  #   volumes:
-  #     - qdrant_storage:/qdrant/storage
-  #   environment:
-  #     QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY}
-  #   networks:
-  #     - ${NETWORK_NAME}
+      - n8n-ollama-network
 
   pgvector-db:
     image: pgvector/pgvector:pg17
     container_name: pgvector-db
     restart: always
-    ports:
-      - "5434:5432"
     environment:
       POSTGRES_DB: ${PGVECTOR_DB}
       POSTGRES_USER: ${PGVECTOR_USER}
       POSTGRES_PASSWORD: ${PGVECTOR_PASSWORD}
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -h 127.0.0.1 -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
     volumes:
       - pgvector-data:/var/lib/postgresql/data
     networks:
-      - ${NETWORK_NAME}
+      - n8n-ollama-network
+
+  openbao:
+    image: quay.io/openbao/openbao:2.7.3
+    command: ["server"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8200:8200"
+    environment:
+      BAO_ADDR: http://127.0.0.1:8200
+      BAO_API_ADDR: "${OPENBAO_API_ADDR:-http://127.0.0.1:8200}"
+      BAO_CLUSTER_ADDR: https://127.0.0.1:8201
+      BAO_LOCAL_CONFIG: |
+        {
+          "ui": true,
+          "listener": {
+            "tcp": {
+              "address": "0.0.0.0:8200",
+              "cluster_address": "127.0.0.1:8201",
+              "tls_disable": true
+            }
+          },
+          "storage": {
+            "raft": {
+              "path": "/openbao/file",
+              "node_id": "openbao"
+            }
+          }
+        }
+    volumes:
+      - openbao-data-reset:/openbao/file
+    networks:
+      - openbao-network
+    healthcheck:
+      test: ["CMD", "bao", "status"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
 
   # langflow:
   #   image: langflowai/langflow:latest
@@ -122,11 +158,28 @@ services:
   #     - langflow-data:/app/langflow
   #   networks:
   #     - ${NETWORK_NAME}
-    
+
   #   entrypoint: /bin/sh -c "chown -R 1000:1000 /app/langflow && python -m langflow run --host 0.0.0.0 --port 7860"
+
+
+  # qdrant:
+  #   image: qdrant/qdrant:latest
+  #   container_name: qdrant
+  #   restart: always
+  #   ports:
+  #     - "6333:6333"
+  #     - "6334:6334"
+  #   volumes:
+  #     - qdrant_storage:/qdrant/storage
+  #   environment:
+  #     QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY}
+  #   networks:
+  #     - ${NETWORK_NAME}
 
 networks:
   n8n-ollama-network:
+    driver: bridge
+  openbao-network:
     driver: bridge
 
 volumes:
@@ -137,3 +190,5 @@ volumes:
   qdrant_storage:
   pgvector-data:
   langflow-data:
+  openbao-data:
+  openbao-data-reset:
